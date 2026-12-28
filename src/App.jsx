@@ -4,16 +4,65 @@ import "./App.css";
 /* ============================================
    SUPABASE REST LAYER (sin cambios en lógica de red)
    ============================================ */
-const SUPABASE_URL = "https://rjdmxppvauclculiahya.supabase.co";
-const SUPABASE_ANON_KEY = "sb_publishable_q1vnO3OSWcNrUKiVKXczsA_vsnz0kB_";
+const SUPABASE_URL = "https://ljevcnldkwpeyxidgtim.supabase.co";
+const SUPABASE_ANON_KEY = "sb_publishable_w-Cj9Jzcuy_jocfGuhoYvQ_eBGTcrNd";
 
 const sbCfg = { url: SUPABASE_URL, key: SUPABASE_ANON_KEY };
 let _sbStatus = { ok: false, lastOk: 0, retrying: false, waking: false };
 function getSbStatus() { return _sbStatus; }
 
+/* ============================================
+   SESIÓN SEGURA (Supabase Auth)
+   Sin una sesión válida no se pide ni se guarda ningún dato.
+   ============================================ */
+const AUTH_KEY = "tinoco_auth";
+const STAFF_DOMAIN = "@personal.tinoco-hotel.vercel.app";
+const staffEmail = (u) => { const x = u.trim().toLowerCase(); return x.includes("@") ? x : x + STAFF_DOMAIN; };
+let _onAuthLost = null;
+function loadAuth() { try { return JSON.parse(localStorage.getItem(AUTH_KEY)); } catch { return null; } }
+function saveAuth(t) { localStorage.setItem(AUTH_KEY, JSON.stringify({ access: t.access_token, refresh: t.refresh_token, exp: Date.now() + t.expires_in * 1000 })); }
+
+async function authCall(path, body, token) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const h = { "Content-Type": "application/json", apikey: sbCfg.key };
+    if (token) h.Authorization = "Bearer " + token;
+    const r = await fetch(sbCfg.url + "/auth/v1/" + path, { method: "POST", headers: h, body: JSON.stringify(body || {}), signal: controller.signal });
+    const data = r.status === 204 ? {} : await r.json().catch(() => ({}));
+    return { ok: r.ok, status: r.status, data };
+  } catch { return { ok: false, status: 0, data: {} }; }
+  finally { clearTimeout(timeout); }
+}
+const passwordLogin = (user, pass) => authCall("token?grant_type=password", { email: staffEmail(user), password: pass });
+const authError = (r) => r.status === 0 || r.status >= 500 ? "No hay conexión. Intenta de nuevo." : r.status === 429 ? "Demasiados intentos. Espera unos minutos." : "Usuario o contraseña incorrectos";
+
+/* Renueva la sesión cuando está por vencer. Una sola renovación a la vez, también entre pestañas. */
+let _refreshing = null;
+async function doRefresh() {
+  const a = loadAuth();
+  if (!a) return null;
+  if (a.exp - Date.now() > 60000) return a.access;
+  const r = await authCall("token?grant_type=refresh_token", { refresh_token: a.refresh });
+  const now = loadAuth();
+  if (!now) return null;
+  if (r.ok) { saveAuth(r.data); return r.data.access_token; }
+  if (r.status >= 400 && r.status < 500 && r.status !== 429 && _onAuthLost) _onAuthLost();
+  return null;
+}
+async function getToken() {
+  const a = loadAuth();
+  if (!a) return null;
+  if (a.exp - Date.now() > 60000) return a.access;
+  if (!_refreshing) _refreshing = (navigator.locks ? navigator.locks.request("tinoco_refresh", doRefresh) : doRefresh()).finally(() => { _refreshing = null; });
+  return _refreshing;
+}
+
 async function sbRest(table, method, body, filter, prefer) {
+  const token = await getToken();
+  if (!token) return null;
   const url = sbCfg.url + "/rest/v1/" + table + (filter ? "?" + filter : "");
-  const h = { "Content-Type": "application/json", apikey: sbCfg.key, Authorization: "Bearer " + sbCfg.key };
+  const h = { "Content-Type": "application/json", apikey: sbCfg.key, Authorization: "Bearer " + token };
   if (method !== "GET") h["Prefer"] = prefer || "return=representation";
   const opts = { method, headers: h };
   if (body) opts.body = JSON.stringify(body);
@@ -69,8 +118,10 @@ function startKeepAlive() {
   if (_keepAliveInterval) return;
   _keepAliveInterval = setInterval(async () => {
     try {
+      const token = await getToken();
+      if (!token) return;
       const r = await fetch(sbCfg.url + "/rest/v1/users?select=id&limit=1", {
-        headers: { apikey: sbCfg.key, Authorization: "Bearer " + sbCfg.key }
+        headers: { apikey: sbCfg.key, Authorization: "Bearer " + token }
       });
       if (r.ok) _sbStatus = { ..._sbStatus, ok: true, lastOk: Date.now() };
     } catch {}
@@ -92,7 +143,7 @@ async function flushQueue() {
   if (_syncing) return;
   const q = loadQueue();
   if (q.length === 0) return;
-  if (!navigator.onLine) return;
+  if (!navigator.onLine || !loadAuth()) return;
   _syncing = true;
   const failed = [];
   for (const op of q) {
@@ -204,11 +255,13 @@ const Fld = memo(function Fld({ label, type = "text", opts, value, onChange, ro,
 /* ============================================
    DATA MAPPERS (sin cambios)
    ============================================ */
+/* Las fotos se guardan dentro de la base: se achican para no pasar el limite gratuito. */
+const achicarFoto = (src) => new Promise((ok) => { const im = new Image(); im.onload = () => { try { const k = Math.min(1, 1000 / Math.max(im.width, im.height)); const c = document.createElement("canvas"); c.width = Math.round(im.width * k); c.height = Math.round(im.height * k); const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(im, 0, 0, c.width, c.height); const out = c.toDataURL("image/jpeg", 0.72); ok(out.length < src.length ? out : src); } catch { ok(src); } }; im.onerror = () => ok(src); im.src = src; });
 const parseJ = (v) => { if (!v) return []; if (typeof v === "string") try { return JSON.parse(v); } catch { return []; } return v; };
 const dbToRoom = (r) => ({ id: r.id, name: r.name, type: r.type_id, floor: r.floor, photos: parseJ(r.photos), obs: parseJ(r.observations) });
 const dbToType = (t) => ({ id: t.id, name: t.name, base: Number(t.base_price), high: Number(t.high_price), beds15: Number(t.beds_plaza_media) || 0, beds2: Number(t.beds_dos_plazas) || 0, cap: (Number(t.beds_plaza_media) || 0) + 2 * (Number(t.beds_dos_plazas) || 0) });
 const dbToHol = (h) => ({ id: h.id, name: h.name, s: h.start_date, e: h.end_date, icon: h.icon || "🎉" });
-const dbToUser = (u) => ({ id: u.id, name: u.name, user: u.username, pass: u.password });
+const dbToUser = (u) => ({ id: u.id, name: u.name, user: u.username });
 function dbToRes(r) {
   const checkin = r.checkin || "";
   const checkout = r.checkout || "";
@@ -238,17 +291,19 @@ function resToDb(r) {
 const SESSION_KEY = "tinoco_session";
 const SESSION_TIMEOUT = 20 * 60 * 1000;
 function saveSession(user) { try { localStorage.setItem(SESSION_KEY, JSON.stringify({ user, ts: Date.now() })); } catch {} }
-function loadSession() { try { const raw = localStorage.getItem(SESSION_KEY); if (!raw) return null; const s = JSON.parse(raw); if (Date.now() - s.ts > SESSION_TIMEOUT) { localStorage.removeItem(SESSION_KEY); return null; } return s.user; } catch { return null; } }
-function clearSession() { try { localStorage.removeItem(SESSION_KEY); } catch {} }
+function loadSession() { try { const raw = localStorage.getItem(SESSION_KEY); if (!raw) return null; const s = JSON.parse(raw); if (Date.now() - s.ts > SESSION_TIMEOUT || !loadAuth()) { clearSession(); return null; } return s.user; } catch { return null; } }
+function clearSession() { try { [SESSION_KEY, AUTH_KEY, "tinoco_cache_v2"].forEach((k) => localStorage.removeItem(k)); } catch {} }
 
 const NOTES_KEY = "tinoco_notes";
 function loadNotes() { try { const r = localStorage.getItem(NOTES_KEY); return r ? JSON.parse(r) : []; } catch { return []; } }
 function saveNotes(notes) { try { localStorage.setItem(NOTES_KEY, JSON.stringify(notes)); } catch {} }
 
 /* Cache para carga rápida */
-const CACHE_KEY = "tinoco_cache";
+const CACHE_KEY = "tinoco_cache_v2";
+/* La versión anterior guardaba contraseñas en el navegador: se borra lo que haya quedado. */
+try { localStorage.removeItem("tinoco_cache"); if (!localStorage.getItem(AUTH_KEY)) localStorage.removeItem(SESSION_KEY); } catch {}
 function loadCache() { try { const r = localStorage.getItem(CACHE_KEY); return r ? JSON.parse(r) : null; } catch { return null; } }
-function saveCache(data) { try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ...data, _ts: Date.now() })); } catch {} }
+function saveCache(data) { if (!loadAuth()) return; try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ...data, _ts: Date.now() })); } catch {} }
 
 const INV_KEY = "tinoco_inventory";
 const INV_ITEMS = ["toallas","sabanas","sobresabanas","fundas"];
@@ -263,20 +318,29 @@ function useIsMobile(bp = 768) { const [m, sM] = useState(window.innerWidth <= b
 /* ============================================
    LOGIN PAGE
    ============================================ */
-const LoginPage = memo(function LoginPage({ users, onLogin, connStatus, onRetry }) {
+const LoginPage = memo(function LoginPage({ onLogin }) {
   const [u, sU] = useState(""); const [p, sP] = useState(""); const [err, sErr] = useState("");
-  const login = () => { const found = users.find((x) => x.user === u && x.pass === p); if (found) { onLogin(found); sErr(""); } else sErr("Usuario o contraseña incorrectos"); };
-  const dbOk = users.length > 0;
-  const statusInfo = dbOk ? { color: "#27ae60", icon: "🟢", text: "Conectado a Supabase" } : connStatus === "waking" ? { color: "#e67e22", icon: "⏳", text: "Despertando Supabase... espera ~30s" } : connStatus === "error" ? { color: "#c0392b", icon: "🔴", text: "Sin conexión a Supabase" } : { color: "#e67e22", icon: "🟡", text: "Conectando a Supabase..." };
-  return (<div className="login-bg"><div className="login-card"><div className="login-header"><span style={{ fontSize: 36 }}>🏨</span><h1>Tinoco Apart Hotel</h1><p>Sistema de Gestión</p></div><div className="fld" style={{ marginBottom: 10 }}><label>Usuario</label><input value={u} onChange={(e) => { sU(e.target.value); sErr(""); }} placeholder="usuario" /></div><div className="fld" style={{ marginBottom: 10 }}><label>Contraseña</label><input type="password" value={p} onChange={(e) => { sP(e.target.value); sErr(""); }} placeholder="contraseña" onKeyDown={(e) => e.key === "Enter" && login()} /></div>{err && <p className="login-err">{err}</p>}<button className="ba login-btn" onClick={login}>Ingresar</button><div style={{ textAlign: "center", marginTop: 16 }}><span style={{ fontSize: 10, color: statusInfo.color }}>{statusInfo.icon} {statusInfo.text}</span>{connStatus === "error" && <button style={{display:"block",margin:"8px auto 0",background:"none",border:"1px solid #c0392b",color:"#c0392b",padding:"4px 12px",borderRadius:6,fontSize:11,cursor:"pointer"}} onClick={onRetry}>🔄 Reintentar conexión</button>}</div></div></div>);
+  const [busy, sBusy] = useState(false);
+  const login = async () => {
+    if (busy || !u.trim() || !p) return;
+    sBusy(true); sErr("");
+    const r = await passwordLogin(u, p);
+    if (!r.ok) { sErr(authError(r)); sBusy(false); return; }
+    saveAuth(r.data);
+    const list = await sbRest("users", "GET", null, "select=id,name,username&auth_id=eq." + r.data.user.id);
+    if (list && list.length) { onLogin(dbToUser(list[0])); return; }
+    clearSession(); sBusy(false);
+    sErr(list ? "Tu usuario no tiene permiso para entrar." : "No hay conexión. Intenta de nuevo.");
+  };
+  return (<div className="login-bg"><div className="login-card"><div className="login-header"><span style={{ fontSize: 36 }}>🏨</span><h1>Tinoco Apart Hotel</h1><p>Sistema de Gestión</p></div><div className="fld" style={{ marginBottom: 10 }}><label>Usuario</label><input value={u} onChange={(e) => { sU(e.target.value); sErr(""); }} placeholder="usuario" /></div><div className="fld" style={{ marginBottom: 10 }}><label>Contraseña</label><input type="password" value={p} onChange={(e) => { sP(e.target.value); sErr(""); }} placeholder="contraseña" onKeyDown={(e) => e.key === "Enter" && login()} /></div>{err && <p className="login-err">{err}</p>}<button className="ba login-btn" onClick={login} disabled={busy}>{busy ? "Ingresando..." : "Ingresar"}</button><a className="web-link" href="https://tinoco-hotel-convenciones.vercel.app">Volver a la página web</a></div></div>);
 });
 
 /* ============================================
    MAIN APP
    ============================================ */
 export default function App() {
-  const [loading, setLoading] = useState(true);
   const [curUser, setCurUser] = useState(() => loadSession());
+  const [loading, setLoading] = useState(() => !!curUser);
   const [pg, setPg] = useState("reg");
   const [users, setUsers] = useState([]);
   const [types, setTypes] = useState([]);
@@ -290,8 +354,17 @@ export default function App() {
   const pollRef = useRef(null);
   const [connStatus, setConnStatus] = useState("connecting");
 
-  const handleLogin = useCallback((user) => { setCurUser(user); saveSession(user); }, []);
-  const handleLogout = useCallback(() => { setCurUser(null); clearSession(); }, []);
+  const handleLogin = useCallback((user) => { saveSession(user); setLoading(true); setCurUser(user); }, []);
+  const handleLogout = useCallback(() => {
+    const a = loadAuth();
+    clearSession(); setCurUser(null); setModal(null); setLoading(false);
+    setUsers([]); setTypes([]); setRooms([]); setRes([]); setHols([]); setClnOverrides({});
+    staticLoaded.current = false;
+    if (a) authCall("logout?scope=local", null, a.access);
+  }, []);
+  useEffect(() => { _onAuthLost = handleLogout; return () => { _onAuthLost = null; }; }, [handleLogout]);
+  /* Si se cierra la sesión en otra pestaña, también se cierra aquí. */
+  useEffect(() => { const h = (e) => { if (e.key === AUTH_KEY && !e.newValue) handleLogout(); }; window.addEventListener("storage", h); return () => window.removeEventListener("storage", h); }, [handleLogout]);
 
   useEffect(() => { if (!curUser) return; const refresh = () => saveSession(curUser); const evts = ["click","keydown","scroll","touchstart"]; evts.forEach(e => window.addEventListener(e, refresh, {passive:true})); return () => evts.forEach(e => window.removeEventListener(e, refresh)); }, [curUser]);
 
@@ -313,7 +386,8 @@ export default function App() {
     try {
       if (!staticLoaded.current || forceAll) {
         if (!loadCache()) setConnStatus("connecting");
-        const [u, t, r, rv, h, c] = await Promise.all([sbRest("users","GET",null,"select=*"),sbRest("room_types","GET",null,"select=*"),sbRest("rooms","GET",null,"select=*"),sbRest("reservations","GET",null,"select=*"),sbRest("holidays","GET",null,"select=*"),sbRest("cleaning_overrides","GET",null,"select=*")]);
+        const [u, t, r, rv, h, c] = await Promise.all([sbRest("users","GET",null,"select=id,name,username"),sbRest("room_types","GET",null,"select=*"),sbRest("rooms","GET",null,"select=*"),sbRest("reservations","GET",null,"select=*"),sbRest("holidays","GET",null,"select=*"),sbRest("cleaning_overrides","GET",null,"select=*")]);
+        if (!loadAuth()) return;
         const anyOk = u || t || r || rv;
         if (anyOk) {
           setConnStatus("ok");
@@ -330,6 +404,7 @@ export default function App() {
         }
       } else {
         const [rv, c] = await Promise.all([sbRest("reservations","GET",null,"select=*"),sbRest("cleaning_overrides","GET",null,"select=*")]);
+        if (!loadAuth()) return;
         if (rv) { const mrv = rv.map(dbToRes); setRes(mrv); const cc = loadCache(); if (cc) saveCache({...cc, res: mrv}); }
         if (c) { const mc = {}; c.forEach((row) => { mc[row.override_key] = { key: row.override_key, roomId: row.room_id, status: row.status, by: row.done_by, at: row.done_at, user: row.registered_by }; }); setClnOverrides(mc); const cc = loadCache(); if (cc) saveCache({...cc, cln: mc}); }
         if (rv || c) { setConnStatus("ok"); _sbStatus = { ..._sbStatus, ok: true, lastOk: Date.now() }; }
@@ -339,13 +414,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!curUser) return;
     loadAll(true);
     startKeepAlive();
     /* Flush queue on start if online */
     if (navigator.onLine) flushQueue().then(() => setPendingOps(loadQueue().length));
     pollRef.current = setInterval(() => { if (navigator.onLine) { loadAll(false); flushQueue().then(() => setPendingOps(loadQueue().length)); } }, 300000);
     return () => { clearInterval(pollRef.current); stopKeepAlive(); };
-  }, [loadAll]);
+  }, [loadAll, curUser]);
 
   /* MEJORA: índice de reservas por roomId - se recalcula solo cuando cambia res */
   const resIndex = useMemo(() => buildResIndex(res), [res]);
@@ -416,7 +492,7 @@ export default function App() {
   ];
 
   if (loading) return (<div className="login-bg"><div className="login-card" style={{ textAlign: "center" }}><span style={{ fontSize: 48, display: "block", marginBottom: 16 }}>🏨</span><h2 style={{ fontFamily: "var(--FD)", fontSize: 18, color: "#6B3410", marginBottom: 8 }}>Tinoco Apart Hotel</h2><p style={{ fontSize: 13, color: "#888" }}>{connStatus === "waking" ? "⏳ Despertando base de datos..." : connStatus === "error" ? "⚠️ Intentando conectar..." : "Cargando datos..."}</p>{connStatus === "waking" && <p style={{ fontSize: 11, color: "#e67e22", marginTop: 8 }}>Supabase free se duerme tras inactividad. Espera ~30 seg...</p>}<div style={{ marginTop: 20 }}><div style={{ width: 40, height: 40, border: "4px solid #e0dcd6", borderTopColor: connStatus === "waking" ? "#e67e22" : connStatus === "error" ? "#c0392b" : "#8B4513", borderRadius: "50%", animation: "spin 1s linear infinite", margin: "0 auto" }} /></div>{connStatus === "error" && <button className="ba" style={{marginTop:16,fontSize:12}} onClick={()=>{setLoading(true);loadAll(true);}}>🔄 Reintentar</button>}</div></div>);
-  if (!curUser) return (<LoginPage users={users} onLogin={handleLogin} connStatus={connStatus} onRetry={()=>{setLoading(true);loadAll(true);}} />);
+  if (!curUser) return (<LoginPage onLogin={handleLogin} />);
 
   return (
     <div className="app">
@@ -424,7 +500,7 @@ export default function App() {
         <div className="hdr-l"><span className="hdr-ico">🏨</span><div><h1 className="hdr-t">Tinoco Apart Hotel</h1><p className="hdr-s">Sistema de Gestión — {!isOnline ? "📴 Sin internet" + (pendingOps > 0 ? ` (${pendingOps} pendiente${pendingOps>1?"s":""})` : " (modo local)") : connStatus === "ok" ? (pendingOps > 0 ? `⏳ Sincronizando ${pendingOps}...` : "En línea") : connStatus === "waking" ? "⏳ Reconectando..." : connStatus === "error" ? "⚠️ Sin conexión" : "Conectando..."}</p></div></div>
         <nav className="hdr-nav">
           {nav.map((n2) => (<button key={n2.id} className={"nv" + (pg === n2.id ? " ac" : "") + (n2.id === "avisos" && conflicts.length > 0 && pg !== "avisos" ? " nv-warn" : "")} onClick={() => setPg(n2.id)} style={n2.id === "avisos" && conflicts.length > 0 ? { color: "#ff6b6b" } : undefined}><span className="ni">{n2.i}</span>{n2.l}</button>))}
-          <div className="hdr-user"><span className="hdr-uname">👤 {curUser.name}</span><span style={{ fontSize: 8, color: isOnline ? "#4caf50" : "#e67e22", marginLeft: 4 }}>●</span>{pendingOps>0&&<span style={{fontSize:10,background:"#e67e22",color:"#fff",padding:"1px 6px",borderRadius:10,marginLeft:4}}>{pendingOps}</span>}<button className="hdr-logout" onClick={()=>{flushQueue().then(()=>{setPendingOps(loadQueue().length);loadAll(true);});}} title="Sincronizar datos">🔄</button><button className="hdr-logout" onClick={handleLogout}>Salir</button></div>
+          <div className="hdr-user"><span className="hdr-uname">👤 {curUser.name}</span><span style={{ fontSize: 8, color: isOnline ? "#4caf50" : "#e67e22", marginLeft: 4 }}>●</span>{pendingOps>0&&<span style={{fontSize:10,background:"#e67e22",color:"#fff",padding:"1px 6px",borderRadius:10,marginLeft:4}}>{pendingOps}</span>}<button className="hdr-logout" onClick={()=>{flushQueue().then(()=>{setPendingOps(loadQueue().length);loadAll(true);});}} title="Sincronizar datos">🔄</button><a className="hdr-logout hdr-web" href="https://tinoco-hotel-convenciones.vercel.app" target="_blank" rel="noopener">Página web</a><button className="hdr-logout" onClick={handleLogout}>Salir</button></div>
         </nav>
       </header>
       <main className="cnt">
@@ -591,8 +667,17 @@ function MdlRes({ data, rooms, types, curUser, users, onSave, onClose }) {
   const updAdv = (i,k,v) => setAdvs(p=>p.map((a,j)=>j===i?{...a,[k]:v}:a));
   const rmAdv = (i) => setAdvs(p=>p.filter((_,j)=>j!==i));
   const startAuth = (type,index) => { setAuthM({type,index}); setAuthU(""); setAuthP(""); setAuthE(""); };
-  const confirmAuth = () => {
-    const found=(users||[]).find(x=>x.user===authU&&x.pass===authP);if(!found){setAuthE("Credenciales incorrectas");return;}
+  const [authB, setAuthB] = useState(false);
+  const confirmAuth = async () => {
+    if(authB||!authU.trim()||!authP)return;
+    setAuthB(true);setAuthE("");
+    const r=await passwordLogin(authU,authP);
+    if(!r.ok){setAuthE(authError(r));setAuthB(false);return;}
+    const list=await sbRest("users","GET",null,"select=id,name,username&auth_id=eq."+r.data.user.id);
+    authCall("logout?scope=local",null,r.data.access_token);
+    setAuthB(false);
+    if(!list||!list.length){setAuthE(list?"Ese usuario no tiene permiso.":"No hay conexión. Intenta de nuevo.");return;}
+    const found=dbToUser(list[0]);
     if(authM.type==="checkout"){setCoV({by:found.name,user:found.user});}
     else{updAdv(authM.index,"verifiedBy",found.name);updAdv(authM.index,"verifiedUser",found.user);}
     setAuthM(null);
@@ -643,7 +728,7 @@ function MdlRes({ data, rooms, types, curUser, users, onSave, onClose }) {
         <div className="fld"><label>Usuario</label><input value={authU} onChange={e=>{setAuthU(e.target.value);setAuthE("");}} placeholder="usuario" autoComplete="off"/></div>
         <div className="fld" style={{marginTop:8}}><label>Contraseña</label><input type="password" value={authP} onChange={e=>{setAuthP(e.target.value);setAuthE("");}} placeholder="contraseña" onKeyDown={e=>e.key==="Enter"&&confirmAuth()} autoComplete="off"/></div>
         {authE&&<p style={{color:"#c0392b",fontSize:11,marginTop:6}}>{authE}</p>}
-        <div style={{display:"flex",gap:8,marginTop:14}}><button className="ba bsm" onClick={confirmAuth}>Confirmar</button><button className="bc bsm" onClick={()=>setAuthM(null)}>Cancelar</button></div>
+        <div style={{display:"flex",gap:8,marginTop:14}}><button className="ba bsm" onClick={confirmAuth} disabled={authB}>{authB?"Revisando...":"Confirmar"}</button><button className="bc bsm" onClick={()=>setAuthM(null)}>Cancelar</button></div>
       </div></div>}
     </div></div>
   );
@@ -709,7 +794,7 @@ const PgHab = memo(function PgHab({ rooms, updateRoom, deleteRoom, types, addTyp
   const [zoomImg, setZoomImg] = useState(null);
   const typeCap = (typeFm.beds15||0)+2*(typeFm.beds2||0);
   const aO = () => { if(!ob.trim()||!sel)return; const rm=rooms.find(r=>r.id===sel); updateRoom(sel,{...rm,obs:[...rm.obs,{text:ob.trim(),date:TODAY}]}); sOb(""); };
-  const hP = (e) => { const f2=e.target.files[0]; if(!f2||!sel)return; const rd=new FileReader(); rd.onload=(ev)=>{const rm=rooms.find(r=>r.id===sel);updateRoom(sel,{...rm,photos:[...rm.photos,{id:Date.now(),url:ev.target.result}]});}; rd.readAsDataURL(f2); e.target.value=""; };
+  const hP = (e) => { const f2=e.target.files[0]; if(!f2||!sel)return; const rd=new FileReader(); rd.onload=async(ev)=>{const url=await achicarFoto(ev.target.result);const rm=rooms.find(r=>r.id===sel);updateRoom(sel,{...rm,photos:[...rm.photos,{id:Date.now(),url}]});}; rd.readAsDataURL(f2); e.target.value=""; };
   const saveType = () => { if(!typeFm.name)return alert("Nombre requerido"); const cap=(Number(typeFm.beds15)||0)+2*(Number(typeFm.beds2)||0); if(edType==="new")addType({id:typeFm.name.toLowerCase().replace(/\s+/g,"_")+"_"+Date.now(),name:typeFm.name,base:+typeFm.base,high:+typeFm.high,beds15:+typeFm.beds15,beds2:+typeFm.beds2,cap}); else updateType(edType,{name:typeFm.name,base:+typeFm.base,high:+typeFm.high,beds15:+typeFm.beds15,beds2:+typeFm.beds2,cap}); setEdType(null); };
 
   return (

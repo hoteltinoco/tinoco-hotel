@@ -132,3 +132,5 @@ button{font-family:var(--F);cursor:pointer;border:none;transition:all .15s}
 .conflict-grid{grid-template-columns:1fr!important}
 }
 @media(max-width:600px){.at{min-width:320px}.ath-d{min-width:48px}}
+.web-link{display:block;margin-top:14px;text-align:center;font-size:13px;color:var(--a)}
+.hdr-web{text-decoration:none}
